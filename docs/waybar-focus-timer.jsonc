@@ -1,0 +1,11 @@
+{
+  "custom/focus-timer": {
+    "exec": "focus-timer status",
+    "interval": 1,
+    "return-type": "json",
+    "format": "{}",
+    "tooltip": true,
+    "on-click": "omarchy-launch-tui focus-timer client",
+    "on-click-right": "omarchy-launch-tui focus-timer client --config"
+  }
+}

@@ -1,0 +1,28 @@
+/* Add this to your Waybar style.css */
+
+#custom-focus-timer {
+  padding: 0 10px;
+  border-radius: 6px;
+  font-weight: 600;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+#custom-focus-timer.focus {
+  background: #1f2a24;
+  color: #cfe9d9;
+}
+
+#custom-focus-timer.break {
+  background: #2a1f1f;
+  color: #f0d6d0;
+}
+
+#custom-focus-timer.paused {
+  background: #2a2621;
+  color: #e7dcc8;
+}
+
+#custom-focus-timer.idle {
+  background: #1f1f1f;
+  color: #b9b9b9;
+}
