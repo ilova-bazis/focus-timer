@@ -3,20 +3,24 @@ package tui
 import (
 	"fmt"
 	"math/rand"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"focus-timer/internal/ai"
 	"focus-timer/internal/config"
 	"focus-timer/internal/exercises"
 	"focus-timer/internal/ipc"
 	"focus-timer/internal/notify"
 	"focus-timer/internal/sound"
 	"focus-timer/internal/status"
+	"focus-timer/internal/tasks"
 	"focus-timer/internal/timer"
 )
 
@@ -26,6 +30,7 @@ const (
 	viewMain viewMode = iota
 	viewConfig
 	viewExercises
+	viewTasks
 )
 
 type tickMsg time.Time
@@ -35,27 +40,49 @@ type statusMsg struct {
 	err  error
 }
 
+var ansiEscapePattern = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
+var oscFragmentPattern = regexp.MustCompile(`(?:^|\s)\]?\\?1[01];rgb:[0-9a-fA-F/]+`)
+var controlCharsPattern = regexp.MustCompile(`[\x00-\x08\x0b-\x1f\x7f]`)
+
+type aiPlanMsg struct {
+	plan []tasks.MainTaskPlan
+	raw  string
+	err  error
+}
+
 type model struct {
-	cfg          config.Config
-	state        timer.State
-	view         viewMode
-	exercise     exercises.Exercise
-	exerciseIdx  int
-	notify       *notify.Notifier
-	soundPlayer  *sound.Player
-	statusMsg    string
-	width        int
-	height       int
-	configInputs map[int]textinput.Model
-	selected     int
-	editing      bool
-	listOffset   int
-	listIndex    int
-	rand         *rand.Rand
-	client       *ipc.Client
-	clientMode   bool
-	draftCfg     config.Config
-	draftDirty   bool
+	cfg           config.Config
+	state         timer.State
+	view          viewMode
+	exercise      exercises.Exercise
+	exerciseIdx   int
+	notify        *notify.Notifier
+	soundPlayer   *sound.Player
+	statusMsg     string
+	width         int
+	height        int
+	configInputs  map[int]textinput.Model
+	selected      int
+	editing       bool
+	listOffset    int
+	listIndex     int
+	rand          *rand.Rand
+	client        *ipc.Client
+	clientMode    bool
+	draftCfg      config.Config
+	draftDirty    bool
+	tasks         []tasks.Task
+	tasksIndex    int
+	tasksOffset   int
+	addingTask    bool
+	addMode       string
+	aiPending     bool
+	aiProvider    string
+	aiDebug       bool
+	aiRawResponse string
+	taskInput     textarea.Model
+	planner       *ai.Planner
+	testInput     textarea.Model
 }
 
 func NewModel(cfg config.Config, startInConfig bool, client *ipc.Client) tea.Model {
@@ -73,6 +100,32 @@ func NewModel(cfg config.Config, startInConfig bool, client *ipc.Client) tea.Mod
 		client:      client,
 		clientMode:  client != nil,
 		draftCfg:    cfg,
+		aiProvider:  strings.TrimSpace(cfg.AIProvider),
+		planner:     ai.NewPlanner(cfg),
+	}
+	if m.aiProvider == "" {
+		m.aiProvider = "ollama"
+	}
+
+	taskInput := textarea.New()
+	taskInput.Prompt = ""
+	taskInput.CharLimit = 0
+	taskInput.Placeholder = "Type here..."
+	taskInput.SetWidth(56)
+	taskInput.SetHeight(4)
+	taskInput.ShowLineNumbers = false
+	fs, bs := textarea.DefaultStyles()
+	taskInput.FocusedStyle = fs
+	taskInput.BlurredStyle = bs
+	taskInput.Blur()
+	m.taskInput = taskInput
+
+	list, err := tasks.LoadToday()
+	if err == nil {
+		m.tasks = list
+	} else {
+		m.tasks = []tasks.Task{}
+		m.statusMsg = "Failed to load tasks"
 	}
 
 	if startInConfig {
@@ -97,6 +150,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		inputWidth := msg.Width - 8
+		inputWidth = max(inputWidth, 30)
+		m.taskInput.SetWidth(inputWidth)
+		m.taskInput.SetHeight(4)
 		return m, nil
 	case tickMsg:
 		if m.clientMode {
@@ -123,12 +180,33 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusMsg = "Config saved"
 		}
 		return m, m.clientTickCmd()
+	case aiPlanMsg:
+		m.aiPending = false
+		m.aiRawResponse = msg.raw
+		if msg.err != nil {
+			m.statusMsg = msg.err.Error()
+			m.addingTask = true
+			m.addMode = "ai"
+			m.taskInput.Focus()
+			return m, nil
+		}
+		m.tasks = tasks.ExpandPlan(m.tasks, msg.plan)
+		if err := tasks.SaveToday(m.tasks); err != nil {
+			m.statusMsg = "Failed to save AI tasks"
+		} else {
+			m.statusMsg = "AI tasks added"
+		}
+		m.clearTaskInput()
+		return m, nil
 	case tea.KeyMsg:
 		if m.view == viewConfig {
 			return m.updateConfig(msg)
 		}
 		if m.view == viewExercises {
 			return m.updateExercises(msg)
+		}
+		if m.view == viewTasks {
+			return m.updateTasks(msg)
 		}
 
 		switch msg.String() {
@@ -175,6 +253,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.listOffset = 0
 			m.listIndex = 0
 			return m, nil
+		case "t":
+			m.view = viewTasks
+			m.tasksOffset = 0
+			rows := tasks.BuildRows(m.tasks)
+			if m.tasksIndex >= len(rows) {
+				m.tasksIndex = max(len(rows)-1, 0)
+			}
+			m.addingTask = false
+			m.addMode = ""
+			m.aiPending = false
+			m.taskInput.Blur()
+			return m, nil
 		case "z":
 			if m.clientMode {
 				return m, m.clientActionCmd("snooze")
@@ -182,6 +272,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.snooze()
 			return m, m.tickCmd()
 		}
+	}
+
+	if m.view == viewTasks && m.addingTask {
+		var cmd tea.Cmd
+		m.taskInput, cmd = m.taskInput.Update(msg)
+		m.sanitizeTaskInput()
+		return m, cmd
 	}
 
 	return m, nil
@@ -193,6 +290,8 @@ func (m model) View() string {
 		return m.viewConfig()
 	case viewExercises:
 		return m.viewExercises()
+	case viewTasks:
+		return m.viewTasks()
 	default:
 		return m.viewMain()
 	}
@@ -347,6 +446,13 @@ func (m model) clientSetConfigCmd(cfg config.Config) tea.Cmd {
 func (m *model) applyRemoteStatus(resp ipc.Response) {
 	if resp.Config != nil {
 		m.cfg = *resp.Config
+		m.planner = ai.NewPlanner(m.cfg)
+		if m.aiProvider == "" {
+			m.aiProvider = strings.TrimSpace(m.cfg.AIProvider)
+			if m.aiProvider == "" {
+				m.aiProvider = "gemini"
+			}
+		}
 		if m.view != viewConfig {
 			m.draftCfg = m.cfg
 			m.draftDirty = false
@@ -663,6 +769,172 @@ func (m model) updateExercises(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m model) updateTasks(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	rows := tasks.BuildRows(m.tasks)
+
+	if m.addingTask {
+		if m.aiPending {
+			if msg.String() == "esc" {
+				m.statusMsg = "AI request cancelled"
+				m.clearTaskInput()
+				return m, nil
+			}
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.taskInput, cmd = m.taskInput.Update(msg)
+		m.sanitizeTaskInput()
+		switch msg.String() {
+		case "ctrl+s", "ctrl+enter":
+			raw := strings.TrimSpace(m.taskInput.Value())
+			input := raw
+			if m.addMode != "ai" {
+				input = strings.Join(strings.Fields(raw), " ")
+			}
+			if input == "" {
+				m.clearTaskInput()
+				return m, nil
+			}
+
+			switch m.addMode {
+			case "sub":
+				if len(rows) == 0 {
+					m.statusMsg = "Select a main task first"
+					m.clearTaskInput()
+					return m, nil
+				}
+				selectedRow := rows[m.clampTaskSelection(rows)]
+				mainIndex := tasks.MainTaskIndexForRow(m.tasks, selectedRow)
+				if mainIndex < 0 {
+					m.statusMsg = "Select a main task first"
+					m.clearTaskInput()
+					return m, nil
+				}
+				parentID := m.tasks[mainIndex].ID
+				m.tasks = append(m.tasks, tasks.NewTask(input, parentID))
+				m.statusMsg = "Subtask added"
+			case "ai":
+				m.aiPending = true
+				m.aiRawResponse = ""
+				m.statusMsg = "Generating AI task plan..."
+				return m, m.generateAIPlanCmd(input)
+			default:
+				m.tasks = append(m.tasks, tasks.NewTask(input, 0))
+				m.statusMsg = "Main task added"
+			}
+
+			if err := tasks.SaveToday(m.tasks); err != nil {
+				m.statusMsg = "Failed to save task"
+			}
+			m.clearTaskInput()
+			return m, nil
+		case "esc":
+			m.clearTaskInput()
+			return m, nil
+		}
+		return m, cmd
+	}
+
+	switch msg.String() {
+	case "esc", "q":
+		m.view = viewMain
+		return m, nil
+	case "a":
+		cmd := m.openTaskInput("main")
+		return m, cmd
+	case "A":
+		cmd := m.openTaskInput("sub")
+		return m, cmd
+	case "g":
+		cmd := m.openTaskInput("ai")
+		return m, cmd
+	case "p":
+		if m.aiProvider == "gemini" {
+			m.aiProvider = "ollama"
+		} else {
+			m.aiProvider = "gemini"
+		}
+		m.statusMsg = "AI provider: " + m.aiProvider
+		return m, nil
+	case "v":
+		m.aiDebug = !m.aiDebug
+		if m.aiDebug {
+			m.statusMsg = "AI debug enabled"
+		} else {
+			m.statusMsg = "AI debug disabled"
+		}
+		return m, nil
+	case "up", "k":
+		if m.tasksIndex > 0 {
+			m.tasksIndex--
+		}
+	case "down", "j":
+		if m.tasksIndex < len(rows)-1 {
+			m.tasksIndex++
+		}
+	case "enter", " ":
+		if len(rows) == 0 {
+			return m, nil
+		}
+		selected := rows[m.clampTaskSelection(rows)]
+		idx := selected.Index
+		m.tasks[idx].Done = !m.tasks[idx].Done
+		if selected.Depth == 0 {
+			for i := range m.tasks {
+				if m.tasks[i].ParentID == m.tasks[idx].ID {
+					m.tasks[i].Done = m.tasks[idx].Done
+				}
+			}
+		}
+		if err := tasks.SaveToday(m.tasks); err != nil {
+			m.statusMsg = "Failed to save task"
+		} else {
+			m.statusMsg = "Task updated"
+		}
+		return m, nil
+	case "d":
+		if len(rows) == 0 {
+			return m, nil
+		}
+		selected := rows[m.clampTaskSelection(rows)]
+		id := selected.Task.ID
+		filtered := make([]tasks.Task, 0, len(m.tasks))
+		for _, item := range m.tasks {
+			if item.ID == id {
+				continue
+			}
+			if selected.Depth == 0 && item.ParentID == id {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		m.tasks = filtered
+		rows = tasks.BuildRows(m.tasks)
+		if m.tasksIndex >= len(rows) {
+			m.tasksIndex = max(len(rows)-1, 0)
+		}
+		if err := tasks.SaveToday(m.tasks); err != nil {
+			m.statusMsg = "Failed to save task"
+		} else {
+			m.statusMsg = "Task deleted"
+		}
+		return m, nil
+	}
+
+	if m.tasksIndex < m.tasksOffset {
+		m.tasksOffset = m.tasksIndex
+	}
+	visible := m.height - 10
+	if visible < 4 {
+		visible = 4
+	}
+	if m.tasksIndex >= m.tasksOffset+visible {
+		m.tasksOffset = m.tasksIndex - visible + 1
+	}
+
+	return m, nil
+}
+
 func (m model) viewMain() string {
 	header := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("210")).Render("Focus Timer")
 	phase := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212")).Render(m.state.Phase.String())
@@ -689,7 +961,29 @@ func (m model) viewMain() string {
 		status = lipgloss.NewStyle().Foreground(lipgloss.Color("178")).Render(m.statusMsg)
 	}
 
-	controls := "space start/pause  s skip  r reset  z snooze  c config  e exercises  q quit"
+	doneCount, pendingCount := tasks.Counts(m.tasks)
+	tasksTitle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("223")).Render("Tasks")
+	tasksLine := lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Render(
+		fmt.Sprintf("Today: %d pending, %d done", pendingCount, doneCount),
+	)
+	pendingTitles := tasks.PendingTitles(m.tasks, 3)
+	tasksPreview := lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Render("No pending tasks")
+	if len(pendingTitles) > 0 {
+		tasksPreview = lipgloss.NewStyle().Foreground(lipgloss.Color("248")).Render(
+			"Next: " + strings.Join(pendingTitles, " | "),
+		)
+	}
+
+	tasksPanel := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("252")).
+		Padding(0, 0).
+		Render(strings.Join([]string{
+			tasksTitle,
+			tasksLine,
+			tasksPreview,
+		}, "\n"))
+
+	controls := "space start/pause  s skip  r reset  z snooze  c config  e exercises  t tasks  q quit"
 	controls = lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Render(controls)
 
 	return strings.Join([]string{
@@ -700,6 +994,8 @@ func (m model) viewMain() string {
 		detail,
 		"",
 		exerciseBlock,
+		"",
+		tasksPanel,
 		"",
 		status,
 		controls,
@@ -769,6 +1065,155 @@ func (m model) viewExercises() string {
 	return strings.Join(rows, "\n")
 }
 
+func (m model) viewTasks() string {
+	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("210")).Render("Today's Tasks")
+	rows := []string{title, ""}
+	flatRows := tasks.BuildRows(m.tasks)
+
+	doneCount, pendingCount := tasks.Counts(m.tasks)
+	rows = append(rows, fmt.Sprintf("Pending: %d  Done: %d", pendingCount, doneCount), "")
+
+	if m.addingTask {
+		label := "New main task"
+		if m.addMode == "sub" {
+			label = "New subtask"
+		}
+		if m.addMode == "ai" {
+			label = "AI prompt"
+		}
+		inputBlock := lipgloss.NewStyle().
+			Background(lipgloss.Color("236")).
+			Foreground(lipgloss.Color("252")).
+			Padding(0, 1).
+			Render(m.taskInput.View())
+		rows = append(rows, label+":", inputBlock, "")
+	}
+	if m.aiPending {
+		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("178")).Render("Generating AI task plan..."), "")
+	}
+
+	if len(flatRows) == 0 {
+		rows = append(rows, "No tasks yet. Press a to add your first main task.")
+	} else {
+		visible := m.height - 10
+		if visible < 4 {
+			visible = 4
+		}
+		end := m.tasksOffset + visible
+		if end > len(flatRows) {
+			end = len(flatRows)
+		}
+
+		for i := m.tasksOffset; i < end; i++ {
+			row := flatRows[i]
+			cursor := "  "
+			if i == m.tasksIndex && !m.addingTask {
+				cursor = "> "
+			}
+			checkbox := "[ ]"
+			if row.Task.Done {
+				checkbox = "[x]"
+			}
+			indent := ""
+			if row.Depth == 1 {
+				indent = "  - "
+			}
+			rows = append(rows, fmt.Sprintf("%s%s %s%s", cursor, checkbox, indent, row.Task.Title))
+		}
+	}
+
+	help := "a main  A sub  g ai  p provider  v debug  enter/space toggle  d delete  up/down  esc back"
+	rows = append(rows, "", lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Render(help))
+
+	if m.addingTask {
+		hint := "Multiline enabled. ctrl+s save, enter newline, esc cancel"
+		if m.addMode == "ai" {
+			hint = "Describe your day goal. Multiline enabled. ctrl+s send to AI (" + m.aiProvider + "), esc cancel"
+		}
+		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("178")).Render(hint))
+	}
+	debugState := "off"
+	if m.aiDebug {
+		debugState = "on"
+	}
+	rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Render("AI provider: "+m.aiProvider+"  debug: "+debugState))
+	if m.statusMsg != "" {
+		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("178")).Render(m.statusMsg))
+	}
+	if m.aiDebug && strings.TrimSpace(m.aiRawResponse) != "" {
+		rawView := lipgloss.NewStyle().
+			Background(lipgloss.Color("235")).
+			Foreground(lipgloss.Color("252")).
+			Padding(0, 1).
+			Render(trimRawDebug(m.aiRawResponse, 1200))
+		rows = append(rows, "", lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212")).Render("AI raw response"), rawView)
+	}
+
+	return strings.Join(rows, "\n")
+}
+
+func (m *model) clearTaskInput() {
+	m.taskInput.SetValue("")
+	m.taskInput.Placeholder = "Type here..."
+	m.taskInput.Blur()
+	m.addingTask = false
+	m.addMode = ""
+	m.aiPending = false
+}
+func (m *model) openTaskInput(mode string) tea.Cmd {
+	m.addingTask = true
+	m.addMode = mode
+	m.aiPending = false
+	m.aiRawResponse = ""
+	m.taskInput.Reset()
+	if mode == "ai" {
+		m.taskInput.Placeholder = "Describe your day and constraints..."
+	} else if mode == "sub" {
+		m.taskInput.Placeholder = "Write subtask..."
+	} else {
+		m.taskInput.Placeholder = "Write main task..."
+	}
+	focusCmd := m.taskInput.Focus()
+	return focusCmd
+}
+
+func (m *model) sanitizeTaskInput() {
+	current := m.taskInput.Value()
+	cleaned := ansiEscapePattern.ReplaceAllString(current, "")
+	cleaned = oscFragmentPattern.ReplaceAllString(cleaned, "")
+	cleaned = controlCharsPattern.ReplaceAllString(cleaned, "")
+	cleaned = strings.TrimPrefix(cleaned, "]\\")
+	if cleaned != current {
+		m.taskInput.SetValue(cleaned)
+	}
+}
+
+func (m model) clampTaskSelection(rows []tasks.Row) int {
+	if len(rows) == 0 {
+		return 0
+	}
+	if m.tasksIndex < 0 {
+		return 0
+	}
+	if m.tasksIndex >= len(rows) {
+		return len(rows) - 1
+	}
+	return m.tasksIndex
+}
+
+func (m model) generateAIPlanCmd(prompt string) tea.Cmd {
+	return func() tea.Msg {
+		if m.planner == nil || !m.planner.Enabled(m.aiProvider) {
+			if m.aiProvider == "ollama" {
+				return aiPlanMsg{err: fmt.Errorf("Ollama not configured or not running")}
+			}
+			return aiPlanMsg{err: fmt.Errorf("Gemini not configured: set gemini_api_key")}
+		}
+		plan, raw, err := m.planner.Plan(prompt, m.tasks, m.aiProvider)
+		return aiPlanMsg{plan: plan, raw: raw, err: err}
+	}
+}
+
 func (m model) renderConfigRow(idx int, label, value string) string {
 	cursor := "  "
 	if m.selected == idx {
@@ -803,4 +1248,15 @@ func boolLabel(value bool) string {
 		return "on"
 	}
 	return "off"
+}
+
+func trimRawDebug(value string, maxChars int) string {
+	v := strings.TrimSpace(value)
+	if maxChars < 1 || len(v) <= maxChars {
+		return v
+	}
+	if maxChars < 16 {
+		return v[:maxChars]
+	}
+	return v[:maxChars] + "\n... [truncated]"
 }

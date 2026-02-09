@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"focus-timer/internal/tasks"
 )
 
 type Status struct {
@@ -82,10 +85,20 @@ func PrintWaybar() error {
 	minutes := int(remaining.Minutes())
 	seconds := int(remaining.Seconds()) % 60
 	text := fmt.Sprintf("%s %02d:%02d", status.Phase, minutes, seconds)
-	tooltip := status.Exercise
-	if tooltip == "" {
-		tooltip = "focus-timer"
+	tooltipLines := []string{fmt.Sprintf("%s %02d:%02d", status.Phase, minutes, seconds)}
+	if status.Exercise != "" {
+		tooltipLines = append(tooltipLines, "Exercise: "+status.Exercise)
 	}
+	if list, err := tasks.LoadToday(); err == nil {
+		titles := tasks.PendingTitles(list, 3)
+		if len(titles) > 0 {
+			tooltipLines = append(tooltipLines, "Tasks:")
+			for _, title := range titles {
+				tooltipLines = append(tooltipLines, "- "+trimTooltip(title, 42))
+			}
+		}
+	}
+	tooltip := strings.Join(tooltipLines, "\n")
 	class := "focus"
 	if status.Phase == "Break" {
 		class = "break"
@@ -95,6 +108,16 @@ func PrintWaybar() error {
 	}
 
 	return writePayload(waybarPayload{Text: text, Tooltip: tooltip, Class: class})
+}
+
+func trimTooltip(value string, max int) string {
+	if len(value) <= max {
+		return value
+	}
+	if max <= 3 {
+		return value[:max]
+	}
+	return value[:max-1] + "…"
 }
 
 func writePayload(payload waybarPayload) error {

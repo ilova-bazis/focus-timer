@@ -16,6 +16,11 @@ type Config struct {
 	SoundEnabled         bool   `toml:"sound_enabled"`
 	SoundPath            string `toml:"sound_path"`
 	ExerciseMode         string `toml:"exercise_mode"`
+	AIProvider           string `toml:"ai_provider"`
+	GeminiAPIKey         string `toml:"gemini_api_key"`
+	GeminiModel          string `toml:"gemini_model"`
+	OllamaURL            string `toml:"ollama_url"`
+	OllamaModel          string `toml:"ollama_model"`
 }
 
 func Default() Config {
@@ -27,6 +32,11 @@ func Default() Config {
 		SoundEnabled:         true,
 		SoundPath:            "",
 		ExerciseMode:         "sequential",
+		AIProvider:           "gemini",
+		GeminiAPIKey:         "",
+		GeminiModel:          "gemini-2.5-flash-lite",
+		OllamaURL:            "http://127.0.0.1:11434",
+		OllamaModel:          "gpt-oss:20b",
 	}
 }
 
@@ -64,6 +74,18 @@ func Load() (Config, error) {
 	}
 	if cfg.ExerciseMode == "" {
 		cfg.ExerciseMode = Default().ExerciseMode
+	}
+	if cfg.AIProvider == "" {
+		cfg.AIProvider = Default().AIProvider
+	}
+	if cfg.GeminiModel == "" {
+		cfg.GeminiModel = Default().GeminiModel
+	}
+	if cfg.OllamaURL == "" {
+		cfg.OllamaURL = Default().OllamaURL
+	}
+	if cfg.OllamaModel == "" {
+		cfg.OllamaModel = Default().OllamaModel
 	}
 
 	return cfg, nil
